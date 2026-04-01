@@ -1,0 +1,6 @@
+:root{--bg:#050409;--card:#0f1620;--muted:#9aa4b2}
+html,body,#__next{height:100%}
+body{margin:0;background:linear-gradient(180deg,var(--bg),#020204);color:#e6eef6;font-family:Inter,system-ui}
+.container{max-width:900px;margin:60px auto;padding:20px}
+.card{background:var(--card);padding:16px;border-radius:8px}
+.muted{color:var(--muted)}
