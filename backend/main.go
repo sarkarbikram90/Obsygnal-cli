@@ -2,18 +2,23 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type User struct {
@@ -41,18 +46,52 @@ type AgentRun struct {
 var db *sql.DB
 var jwtSecret string
 var agentURL string
+var agentHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+func isDevEnv() bool {
+	env := strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "development")))
+	return env == "development" || env == "dev" || env == "local" || env == "test"
+}
+
+func loadJWTSecret() string {
+	secret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if secret == "" || secret == "please_change_me" || len(secret) < 32 {
+		if !isDevEnv() {
+			log.Fatal("JWT_SECRET must be set to a strong secret (>= 32 characters) in non-development environments")
+		}
+		if secret == "" || secret == "please_change_me" {
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				log.Fatalf("failed to generate ephemeral dev JWT secret: %v", err)
+			}
+			log.Println("warn: JWT_SECRET not set; using ephemeral random secret for local development")
+			return hex.EncodeToString(buf)
+		}
+	}
+	return secret
+}
 
 func main() {
 	port := getEnv("PORT", "8080")
-	jwtSecret = getEnv("JWT_SECRET", "please_change_me")
+	jwtSecret = loadJWTSecret()
 	agentURL = getEnv("AGENT_URL", "http://agent:8000")
 
 	// Connect to Postgres
 	pgUser := getEnv("POSTGRES_USER", "obsy")
-	pgPass := getEnv("POSTGRES_PASSWORD", "obsy")
+	pgPass := os.Getenv("POSTGRES_PASSWORD")
+	if pgPass == "" {
+		if !isDevEnv() {
+			log.Fatal("POSTGRES_PASSWORD must be set in non-development environments")
+		}
+		pgPass = "obsy"
+	}
 	pgDB := getEnv("POSTGRES_DB", "obsy")
 	pgHost := getEnv("DB_HOST", "postgres")
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:5432/%s?sslmode=disable", pgUser, pgPass, pgHost, pgDB)
+	sslMode := getEnv("PGSSLMODE", "disable")
+	if !isDevEnv() && os.Getenv("PGSSLMODE") == "" {
+		sslMode = "require"
+	}
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:5432/%s?sslmode=%s", pgUser, pgPass, pgHost, pgDB, sslMode)
 	var err error
 	db, err = sql.Open("postgres", connStr)
 	if err != nil {
@@ -82,9 +121,10 @@ func main() {
 
 	// Agent status (internal)
 	r.GET("/agents/status", func(c *gin.Context) {
-		resp, err := http.Get(agentURL + "/health")
+		resp, err := agentHTTPClient.Get(agentURL + "/health")
 		if err != nil {
-			c.JSON(500, gin.H{"ok": false, "error": err.Error()})
+			log.Printf("agent health check failed: %v", err)
+			c.JSON(502, gin.H{"ok": false, "error": "agent unavailable"})
 			return
 		}
 		defer resp.Body.Close()
@@ -100,6 +140,16 @@ func getEnv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func verifyPassword(stored, provided string) bool {
+	if strings.HasPrefix(stored, "$2a$") || strings.HasPrefix(stored, "$2b$") || strings.HasPrefix(stored, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(provided)) == nil
+	}
+	if isDevEnv() && strings.EqualFold(os.Getenv("ALLOW_LEGACY_PLAINTEXT_PASSWORDS"), "true") {
+		return subtle.ConstantTimeCompare([]byte(stored), []byte(provided)) == 1
+	}
+	return false
 }
 
 func loginHandler(c *gin.Context) {
@@ -118,7 +168,7 @@ func loginHandler(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "invalid credentials"})
 		return
 	}
-	if creds.Password != user.Password {
+	if !verifyPassword(user.Password, creds.Password) {
 		c.JSON(401, gin.H{"error": "invalid credentials"})
 		return
 	}
@@ -160,7 +210,12 @@ func authMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(401, gin.H{"error": "invalid token claims"})
 			return
 		}
-		c.Set("user_id", int(claims["sub"].(float64)))
+		sub, ok := claims["sub"].(float64)
+		if !ok {
+			c.AbortWithStatusJSON(401, gin.H{"error": "invalid subject claim"})
+			return
+		}
+		c.Set("user_id", int(sub))
 		c.Next()
 	}
 }
@@ -186,10 +241,11 @@ func createTaskHandler(c *gin.Context) {
 	// Call agent
 	body := map[string]interface{}{"task_id": taskID, "input": json.RawMessage(payload.Input)}
 	b, _ := json.Marshal(body)
-	resp, err := http.Post(agentURL+"/run", "application/json", bytes.NewReader(b))
+	resp, err := agentHTTPClient.Post(agentURL+"/run", "application/json", bytes.NewReader(b))
 	if err != nil {
 		updateTaskStatus(taskID, "failed")
-		c.JSON(500, gin.H{"error": "agent call failed", "detail": err.Error()})
+		log.Printf("agent call failed for task %d: %v", taskID, err)
+		c.JSON(502, gin.H{"error": "agent call failed"})
 		return
 	}
 	defer resp.Body.Close()
